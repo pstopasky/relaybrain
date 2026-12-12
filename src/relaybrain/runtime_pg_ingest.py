@@ -231,16 +231,23 @@ def _utc_stamp() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def build_processing_status(cfg, connection, worker):
-    """The processing snapshot writer (processing_status.py) beside the CAS root, or None for an S3-only store."""
-    from . import processing_status
-    path = processing_status.default_path(cfg.cas)
-    if path is None:
+def start_processing_status(cfg, connect, worker, stop, log=None):
+    """Start optional background sampling without sharing the ingest connection."""
+    if not cfg.processing_status or cfg.cas is None:
         return None
-    status = processing_status.ProcessingStatus(connection, cfg.deployment.id, path)
+    from . import processing_status
     board = getattr(worker, "board_ingest", None)
-    if board is not None:
-        status.board_cadence = {"batch": board.batch, "poll_seconds": board.poll_seconds}
+    cadence = None if board is None else {"batch": board.batch, "poll_seconds": board.poll_seconds}
+    status = processing_status.ProcessingStatus(
+        connect, cfg.deployment.id, processing_status.default_path(cfg.cas), board_cadence=cadence,
+    )
+    write = log or sys.stderr.write
+    thread = threading.Thread(target=status.run, args=(stop, write), name="processing-status", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        write("relaybrain-pg-ingest: processing status sampler could not start\n")
+        return None
     return status
 
 
@@ -261,23 +268,12 @@ def finished_items(pipeline: str, result) -> int:
     return sum(1 for _, o in outcomes if not (o in _NOT_FINISHED or str(o).startswith("fanout:")))
 
 
-def record_pass(status, pipeline: str, result, started: float) -> int:
-    finished = finished_items(pipeline, result)
-    if status is not None and finished:
-        status.record(pipeline, finished, time.monotonic() - started)
-    return finished
-
-
-def write_processing_status(status, *, force: bool = False, log=None) -> None:
-    """Write the snapshot when due; a refusal is logged by class and never stops the daemon (a lost connection does)."""
+def record_pass(status, pipeline: str, result, started: float) -> None:
     if status is None:
         return
-    try:
-        status.write(force=force)
-    except Exception as error:
-        if reason_of(error) in ("connection", "closed"):
-            raise
-        (log or sys.stderr.write)("relaybrain-pg-ingest: processing status not written (%s)\n" % type(error).__name__)
+    finished = finished_items(pipeline, result)
+    if finished:
+        status.record(pipeline, finished, time.monotonic() - started)
 
 
 def run_notes_index(worker, log=None) -> dict | None:
@@ -322,15 +318,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         worker = build_worker(cfg, conn)
-        status = build_processing_status(cfg, conn, worker)
+        status = None
+        if not args.once:
+            status = start_processing_status(
+                cfg, lambda: psycopg.connect(cfg.conninfo, connect_timeout=2, autocommit=False), worker, stop,
+            )
         while True:
             started = time.monotonic()
-            finished = record_pass(status, "notes", run_notes_index(worker), started)
+            record_pass(status, "notes", run_notes_index(worker), started)
             started = time.monotonic()
-            finished += record_pass(status, "board", run_board_ingest(worker, started), started)
+            record_pass(status, "board", run_board_ingest(worker, started), started)
             started = time.monotonic()
-            finished += record_pass(status, "documents", worker.cycle(), started)
-            write_processing_status(status, force=finished > 0)
+            record_pass(status, "documents", worker.cycle(), started)
             if args.once or stop.wait(cfg.poll_seconds):
                 return 0
     except CasError as error:
@@ -343,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"relaybrain-pg-ingest stopped: {error}\n")
         return EXIT_VERDICT
     finally:
+        stop.set()
         try:
             conn.close()
         except Exception:

@@ -1000,8 +1000,7 @@ def _native_own_stats_v2(source, scope, f):
 
 
 PROCESSING_STALE_SECONDS = 60
-PROCESSING_MAX_BYTES = 131_072
-_PROCESSING_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PROCESSING_MAX_BYTES = 16_384
 _MAX_WIRE_INTEGER = 2**53 - 1
 
 
@@ -1023,10 +1022,9 @@ def _processing_time(value, *, optional=False):
     return safe
 
 
-def processing_block(cas_root, deployment_id, *, board_items=False, now=None):
-    """Expose operational aggregates on the estate channel. The authenticated Core broker can separately
-    request a bounded Board preview for its own current per-item read checks."""
-    from .processing_status import CATEGORIES, MAX_ITEMS, PIPELINES, SCHEMA, default_path
+def processing_block(cas_root, deployment_id, *, now=None):
+    """Expose only operational aggregates on the shared estate channel."""
+    from .processing_status import CATEGORIES, PIPELINES, SCHEMA, default_path
 
     path = default_path(cas_root)
     if path is None or deployment_id is None:
@@ -1083,17 +1081,6 @@ def processing_block(cas_root, deployment_id, *, board_items=False, now=None):
                 raise StatsContract()
             seen_categories.add(name)
             categories.append({"category": name, **{k: _nonneg(category[k]) for k in ("items", "chunks", "vectors")}})
-        items = []
-        if board_items and not stale:
-            raw_items = doc["items"]
-            if not isinstance(raw_items, list) or len(raw_items) > MAX_ITEMS:
-                raise StatsContract()
-            for item in raw_items:
-                kind, ident = item["kind"], item["id"]
-                if kind not in ("report", "task") or not isinstance(ident, str) or not _PROCESSING_ID.fullmatch(ident):
-                    raise StatsContract()
-                items.append({"kind": kind, "id": ident, "updatedAt": _processing_time(item["updatedAt"]),
-                              **{k: _nonneg(item[k]) for k in ("version", "chunks", "vectors")}})
         return {
             "available": True,
             "updatedAt": updated,
@@ -1104,7 +1091,7 @@ def processing_block(cas_root, deployment_id, *, board_items=False, now=None):
             "pipelines": pipelines,
             "inventory": {**{k: _nonneg(inventory[k]) for k in ("items", "chunks", "vectors")},
                           "byCategory": categories},
-            "items": items,
+            "items": [],
             "itemsTruncated": False,
         }
     except (StatsContract, ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError):
@@ -1148,10 +1135,13 @@ def _handle_estate_v3(service, governor, r):
         if source is None:
             result["processing"] = {"available": False, "reason": "unsupported"}
         else:
-            result["processing"] = processing_block(getattr(source, "cas", None), source.deployment.id,
-                                                    board_items=want_board_items)
+            # Accept the preview request from draft clients without exposing identities to
+            # holders of the shared estate credential.
+            result["processing"] = processing_block(getattr(source, "cas", None), source.deployment.id)
         if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > MAX_RESPONSE_BYTES:
             result["processing"] = {"available": False, "reason": "too_large"}
+            if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > MAX_RESPONSE_BYTES:
+                del result["processing"]
     _check_safe_output(result, is_own=False)
     body_bytes = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(body_bytes) > MAX_RESPONSE_BYTES or len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > MAX_RESPONSE_BYTES:

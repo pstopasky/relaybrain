@@ -740,13 +740,14 @@ class IngestConfig:
     embedding: EmbeddingConfig|None=None
     s3: object=None
     relayhall_source: RelayHallSourceConfig|None=None
+    processing_status: bool=False
     def __repr__(self):return "IngestConfig(deployment="+self.deployment.id+")"
     @property
     def conninfo(self):return conninfo(self.database,self.user,self.password,"relaybrain-pg-ingest")
 
 def load_ingest_config(path):
     d=_object(_load_document(path),"config",("schema_version","deployment","database","login","digester"),
-        ("cas","s3","poll_seconds","documents","embedding","relayhall_source"))
+        ("cas","s3","poll_seconds","documents","embedding","relayhall_source","processing_status"))
     deployment,_=_deployment(d["deployment"],False)
     database=_database(d["database"])
     user,password=_login(d["login"],"login")
@@ -766,4 +767,7 @@ def load_ingest_config(path):
     # The source publishes through the S2 pipeline, which is built from the embedding block (templates, provider
     # secrets, CA); without it there is no pipeline to publish into.
     _require(source is None or embedding is not None,"relayhall_source requires the embedding block")
-    return IngestConfig(deployment,database,user,password,cas,digester_socket,digester_uid,poll,documents,embedding,s3,source)
+    processing_status=d.get("processing_status",False)
+    _require(type(processing_status) is bool,"processing_status")
+    return IngestConfig(deployment,database,user,password,cas,digester_socket,digester_uid,poll,documents,embedding,s3,
+        source,processing_status)

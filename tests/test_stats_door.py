@@ -333,6 +333,35 @@ class StatsDoorTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.post_stats(bad, status=400), {"error": "invalid_request"})
 
+    def test_shared_estate_bearer_cannot_request_object_identities(self):
+        from relaybrain import processing_status
+
+        item_id = "11111111-1111-4111-8111-111111111111"
+        dep = "22222222-2222-4222-8222-222222222222"
+        base = {"protocol_version": 2, "audience": "estate", "stats_version": 3, "processing": True}
+        with tempfile.TemporaryDirectory() as directory:
+            cas = pathlib.Path(directory) / "cas"
+            sidecar = processing_status.build_snapshot(
+                [], [(None, 1, 1, 0), ("relayhall:task", 1, 1, 0)], processing_status.Throughput(),
+                deployment_id=dep, now=time.time(),
+            )
+            # A shared-channel client must receive no IDs even if a writer supplies unexpected fields.
+            sidecar.update(items=[{"id": item_id, "kind": "task"}], itemsTruncated=True)
+            processing_status.write_atomic(processing_status.default_path(cas), sidecar)
+            source = SimpleNamespace(cas=cas, deployment=SimpleNamespace(id=dep))
+            with mock.patch.object(stats_door, "_native_pg_stats_source", return_value=source), \
+                    mock.patch.object(stats_door, "_native_estate_stats_v3",
+                                      return_value=({"available": True}, {"available": False})):
+                ordinary = self.client.post("/knowledge/stats", json=base,
+                                            headers={"Authorization": "Bearer " + self.secret})
+                preview = self.client.post("/knowledge/stats", json={**base, "processing_board_items": True},
+                                           headers={"Authorization": "Bearer " + self.secret})
+            self.assertEqual((ordinary.status_code, preview.status_code), (200, 200))
+            self.assertEqual(ordinary.json(), preview.json())
+            self.assertNotIn(item_id, preview.text)
+            self.assertEqual(preview.json()["processing"]["items"], [])
+            self.assertFalse(preview.json()["processing"]["itemsTruncated"])
+
     def test_estate_green_whitelist_nullable_rag_down_and_ttl_cache(self):
         fake_clock = [100.0]
         self.driver._stats_clock = lambda: fake_clock[0]

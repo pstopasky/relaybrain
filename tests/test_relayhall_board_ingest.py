@@ -109,6 +109,18 @@ class SourceConfiguration(Fixture):
                 deployment_config.load_ingest_config(self.config(**change))
             self.assertNotIn(self.token, str(caught.exception))
 
+    def test_processing_status_is_an_independent_boolean_opt_in(self):
+        path = Path(self.config(source=False))
+        self.assertFalse(deployment_config.load_ingest_config(str(path)).processing_status)
+        doc = json.loads(path.read_text())
+        doc["processing_status"] = True
+        path.write_text(json.dumps(doc))
+        self.assertTrue(deployment_config.load_ingest_config(str(path)).processing_status)
+        doc["processing_status"] = "true"
+        path.write_text(json.dumps(doc))
+        with self.assertRaises(deployment_config.ConfigRefused):
+            deployment_config.load_ingest_config(str(path))
+
     def test_the_source_needs_the_embedding_pipeline(self):
         with self.assertRaises(deployment_config.ConfigRefused):
             deployment_config.load_ingest_config(self.config(embedding=False))

@@ -168,16 +168,23 @@ does not establish eligibility.
 
 ### Optional processing statistics
 
-The PostgreSQL daemon writes an atomic aggregate snapshot beside the CAS root when local CAS is configured. The
-v3 estate statistics door returns it only for `processing: true`. The file is bound to one deployment. Counts
-use live current heads and active projections, and the queue excludes jobs without a deployment-qualified kind.
-Notes throughput comes from the local reconciliation pass. A missing, invalid or unsupported snapshot yields
-`available: false` without removing the other statistics.
+Set the top-level `"processing_status": true` on a PostgreSQL ingest daemon with local CAS to enable sampling.
+Existing configurations and one-shot jobs start no status worker. The optional worker uses the same existing
+ingest login through a separate read-only connection. It reads queue counts and writes an atomic aggregate
+snapshot at most once per five seconds. The inventory query runs at most once per thirty seconds, including
+during sustained ingestion. Queries have a short statement timeout. A slow or unavailable sampler does not
+hold the ingestion connection. S3-only installations do not start the worker.
 
-An authenticated Core broker can also request `processing_board_items: true` with `processing: true`. This opt-in
-provides at most 100 live Board item references for Core to authorize against the actual caller before forwarding.
-The aggregate form and stale snapshots contain no item references. Neither form contains native note or document
-identities. Logical board totals come from the Board itself. Indexed copies are processing inventory.
+The file lives beside the CAS root and is bound to one deployment. The queue excludes jobs without a
+deployment-qualified kind. Notes throughput comes from the local reconciliation pass. The inventory result
+contains at most six category rows and one total row. It counts current live heads and active projections
+and counts a document and its derived records as one logical item. Old sidecar schemas and invalid data
+yield an unavailable processing result while other statistics remain usable.
+
+The v3 estate door returns the aggregate snapshot only for `processing: true`. It accepts the optional
+`processing_board_items: true` from draft callers for compatibility. The estate service credential is shared
+with the installer, so the response always has an empty `items` array and `itemsTruncated: false`. The snapshot
+file never retains object identities. Logical Board totals come from the Board itself.
 
 
 ## One content directory (owner ruling E584): the deployment preflight
