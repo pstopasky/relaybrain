@@ -4,7 +4,7 @@ daemon has been finishing work, when the queue should be empty, and what the sto
 The ingest login can read the job queue (rb_jobs), the revisions and the chunk and vector rows; the API's login can
 read none of them directly. So the daemon writes a small JSON snapshot beside the CAS root (`<data>/status/
 processing.json`, replaced atomically) and the statistics door reads that file for the estate view
-(stats_door.processing_block). The snapshot carries counts, timings and item identities only: no title, no
+(stats_door.processing_block). The snapshot carries counts, timings and optional Board identities only: no title, no
 reference path, no content, no credential.
 
 Pipelines are named by the job's effect kind: `ingest/...` is the RelayHall Reports and Tasks source (`board`),
@@ -22,36 +22,48 @@ import tempfile
 import time
 from pathlib import Path
 
-SCHEMA = 1
+SCHEMA = 2
 PIPELINES = ("board", "notes", "documents")
 DEFAULT_SECONDS_PER_ITEM = {"board": 2.0, "notes": 2.0, "documents": 60.0}
 WINDOW_SECONDS = 3600.0
-MAX_ITEMS = 200
+MAX_ITEMS = 100
+CATEGORIES = frozenset({
+    "relayhall:report", "relayhall:task", "relaybrain:note", "relaybrain:document",
+    "relaybrain:document-text", "relaybrain:document-transcript",
+})
 WRITE_EVERY_SECONDS = 5.0
 
+# Queue records without a deployment in their effect kind cannot be attributed safely. The note
+# worker's completed throughput is still measured locally, inside this deployment.
 QUEUE_SQL = (
-    "SELECT CASE WHEN starts_with(o.effect_kind,'ingest/') THEN 'board'"
-    " WHEN starts_with(o.effect_kind,'notes/') THEN 'notes'"
-    " WHEN starts_with(o.effect_kind,'documents/') THEN 'documents' ELSE 'other' END AS pipeline,"
-    " count(*) FILTER (WHERE j.state='ready' AND COALESCE(j.next_attempt_at,'-infinity')<=clock_timestamp())::integer AS queued,"
-    " count(*) FILTER (WHERE j.state='ready' AND j.next_attempt_at>clock_timestamp())::integer AS retrying,"
-    " count(*) FILTER (WHERE j.state='leased')::integer AS running,"
-    " count(*) FILTER (WHERE j.state='dead')::integer AS failed,"
-    " count(*) FILTER (WHERE j.state='done')::integer AS done,"
+    "WITH scoped AS ("
+    " SELECT CASE WHEN starts_with(effect_kind,%s) THEN 'board' ELSE 'documents' END AS pipeline,"
+    " id,created_at FROM rb_jobs.outbox"
+    " WHERE starts_with(effect_kind,%s) OR starts_with(effect_kind,%s)"
+    ") SELECT pipeline,"
+    " count(*) FILTER (WHERE j.state='ready' AND j.next_attempt_at<=clock_timestamp()) AS queued,"
+    " count(*) FILTER (WHERE j.state='ready' AND j.next_attempt_at>clock_timestamp()) AS retrying,"
+    " count(*) FILTER (WHERE j.state='leased') AS running,"
+    " count(*) FILTER (WHERE j.state='dead') AS failed,"
+    " count(*) FILTER (WHERE j.state='done') AS done,"
     " min(o.created_at) FILTER (WHERE j.state IN ('ready','leased')) AS oldest_pending"
-    " FROM rb_jobs.jobs j JOIN rb_jobs.outbox o ON o.id=j.outbox_id GROUP BY 1"
+    " FROM scoped o JOIN rb_jobs.jobs j ON o.id=j.outbox_id GROUP BY 1"
 )
 
-# The current revision of every reference, with its chunk and vector counts (any generation: the store keeps one
-# active generation, and a re-embedding catch-up shows as vectors arriving).
+# Use only current live heads and the active model generation. Tombstones also have revision
+# rows, so finding the highest revision alone would count deleted or withdrawn items.
 INVENTORY_SQL = (
-    "WITH latest AS (SELECT DISTINCT ON (r.ref) r.id,r.ref,r.publication_version,r.created_at"
-    " FROM rb_content.revisions r WHERE r.deployment_id=%s ORDER BY r.ref,r.publication_version DESC)"
-    " SELECT l.ref,l.publication_version,l.created_at,"
-    " (SELECT count(DISTINCT c.ordinal) FROM rb_model.chunks c WHERE c.deployment_id=%s AND c.revision_id=l.id)::integer AS chunks,"
-    " (SELECT count(*) FROM rb_model.projections p WHERE p.deployment_id=%s AND p.revision_id=l.id"
-    "  AND p.embedding IS NOT NULL)::integer AS vectors"
-    " FROM latest l ORDER BY l.created_at DESC, l.ref"
+    "SELECT h.ref,h.publication_version,r.created_at,"
+    " (SELECT count(DISTINCT c.ordinal) FROM rb_model.chunks c"
+    " WHERE c.deployment_id=h.deployment_id AND c.revision_id=r.id) AS chunks,"
+    " (SELECT count(*) FROM rb_model.projections p"
+    " JOIN rb_model.generation_heads g ON g.deployment_id=p.deployment_id AND g.generation_id=p.generation_id"
+    " WHERE p.deployment_id=h.deployment_id AND p.revision_id=r.id AND p.embedding IS NOT NULL) AS vectors"
+    " FROM rb_publication.heads h JOIN rb_content.revisions r"
+    " ON (r.deployment_id,r.ref,r.publication_version)=(h.deployment_id,h.ref,h.publication_version)"
+    " WHERE h.deployment_id=%s AND NOT h.tombstoned"
+    " AND (starts_with(h.ref,'relayhall/') OR starts_with(h.ref,'note/') OR starts_with(h.ref,'doc/'))"
+    " ORDER BY r.created_at DESC, h.ref"
 )
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -136,7 +148,8 @@ def eta_seconds(pipeline: str, pending: int, seconds_per_item: float, *, batch: 
     return int(math.ceil(eta))
 
 
-def build_snapshot(queue_rows, inventory_rows, throughput: Throughput, *, now: float, board_cadence=None) -> dict:
+def build_snapshot(queue_rows, inventory_rows, throughput: Throughput, *, deployment_id: str, now: float,
+                   board_cadence=None) -> dict:
     """The snapshot document from the two queries' rows (dicts) and the daemon's throughput record."""
     by_name = {r["pipeline"]: r for r in queue_rows}
     pipelines, total_eta, total_pending = [], 0, 0
@@ -156,43 +169,35 @@ def build_snapshot(queue_rows, inventory_rows, throughput: Throughput, *, now: f
             "completedLastHour": throughput.completed(name),
             "secondsPerItem": round(spi, 2), "etaSeconds": eta,
         })
-    categories, merged, total_chunks, total_vectors = {}, {}, 0, 0
+    categories, logical_items, board_items = {}, set(), []
+    total_chunks, total_vectors = 0, 0
     for row in inventory_rows:
         named = classify(row["ref"])
         if named is None:
             continue
         kind, category, ident = named
+        logical_items.add((kind, ident))
         chunks, vectors = int(row.get("chunks") or 0), int(row.get("vectors") or 0)
-        c = categories.setdefault(category, {"category": category, "items": 0, "chunks": 0, "vectors": 0})
-        c["items"] += 1
-        c["chunks"] += chunks
-        c["vectors"] += vectors
+        counts = categories.setdefault(category, {"category": category, "items": 0, "chunks": 0, "vectors": 0})
+        counts["items"] += 1
+        counts["chunks"] += chunks
+        counts["vectors"] += vectors
         total_chunks += chunks
         total_vectors += vectors
-        # A document's derived text or transcript is its own revision but the same file: merged into one item.
-        item = merged.get((kind, ident))
-        updated = _iso(row.get("created_at"))
-        if item is None:
-            merged[(kind, ident)] = {"kind": kind, "id": ident, "version": int(row["publication_version"]),
-                                     "updatedAt": updated, "chunks": chunks, "vectors": vectors}
-        else:
-            item["chunks"] += chunks
-            item["vectors"] += vectors
-            if updated and (item["updatedAt"] is None or updated > item["updatedAt"]):
-                item["updatedAt"] = updated
-    ordered = sorted(merged.values(), key=lambda i: (i["updatedAt"] or "", i["kind"], i["id"]), reverse=True)
-    items = ordered[:MAX_ITEMS]
+        if kind in ("report", "task") and len(board_items) < MAX_ITEMS:
+            board_items.append({"kind": kind, "id": ident, "version": int(row["publication_version"]),
+                                "updatedAt": _iso(row["created_at"]), "chunks": chunks, "vectors": vectors})
     return {
         "schema": SCHEMA,
+        "deployment": deployment_id,
         "updatedAt": _iso(now),
         "state": "working" if total_pending else "idle",
         "pending": total_pending,
         "etaSeconds": total_eta,
         "pipelines": pipelines,
-        "inventory": {"items": len(merged), "chunks": total_chunks, "vectors": total_vectors,
+        "inventory": {"items": len(logical_items), "chunks": total_chunks, "vectors": total_vectors,
                       "byCategory": sorted(categories.values(), key=lambda c: c["category"])},
-        "items": items,
-        "itemsTruncated": len(ordered) > len(items),
+        "items": board_items,
     }
 
 
@@ -244,12 +249,14 @@ class ProcessingStatus:
         with self.connection.transaction():
             with self.connection.cursor(row_factory=dict_row) as cursor:
                 cursor.execute("SELECT set_config('statement_timeout','4000',true)")
-                queue_rows = cursor.execute(QUEUE_SQL).fetchall()
+                dep = str(self.deployment_id)
+                board = f"ingest/{dep}/"
+                documents = f"documents/digest/{dep}/"
+                queue_rows = cursor.execute(QUEUE_SQL, (board, board, documents)).fetchall()
                 if refresh:
-                    dep = self.deployment_id
-                    self.inventory_rows = cursor.execute(INVENTORY_SQL, (dep, dep, dep)).fetchall()
+                    self.inventory_rows = cursor.execute(INVENTORY_SQL, (dep,)).fetchall()
                     self.inventory_at = now
-        document = build_snapshot(queue_rows, self.inventory_rows, self.throughput, now=now,
+        document = build_snapshot(queue_rows, self.inventory_rows, self.throughput, deployment_id=dep, now=now,
                                   board_cadence=self.board_cadence)
         write_atomic(self.path, document)
         return document

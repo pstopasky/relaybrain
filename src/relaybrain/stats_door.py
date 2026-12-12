@@ -18,7 +18,7 @@ ESTATE_KEYS = {"protocol_version", "audience"}
 OWN_KEYS = {"protocol_version", "audience", "assertion", "filter"}
 ESTATE_KEYS_V2 = ESTATE_KEYS | {"stats_version"}
 OWN_KEYS_V2 = OWN_KEYS | {"stats_version"}
-ESTATE_KEYS_V3_OPT = ESTATE_KEYS_V2 | {"growth", "processing"}
+ESTATE_KEYS_V3_OPT = ESTATE_KEYS_V2 | {"growth", "processing", "processing_board_items"}
 OWN_KEYS_V3_OPT = OWN_KEYS_V2 | {"growth"}
 _GROWTH_KEYS = frozenset({"granularity", "windowDays", "compartment", "noteType", "author"})
 MAX_RESPONSE_BYTES = 262_144
@@ -1000,30 +1000,39 @@ def _native_own_stats_v2(source, scope, f):
 
 
 PROCESSING_STALE_SECONDS = 60
-PROCESSING_MAX_BYTES = 262_144
-_PROCESSING_KINDS = frozenset({"report", "task", "note", "document"})
-_PROCESSING_PIPELINES = ("board", "notes", "documents")
-_PROCESSING_ID = re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$")
-_PROCESSING_CATEGORY = re.compile(r"^relay(?:hall|brain):[a-z-]{1,40}$")
+PROCESSING_MAX_BYTES = 131_072
+_PROCESSING_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MAX_WIRE_INTEGER = 2**53 - 1
 
 
 def _nonneg(value):
-    if type(value) is not int or value < 0 or value > 2**53:
+    if type(value) is not int or not 0 <= value <= _MAX_WIRE_INTEGER:
         raise StatsContract()
     return value
 
 
-def processing_block(cas_root, *, now=None):
-    """The ingest daemon's processing snapshot (processing_status.py) for the estate view, shaped field by field: counts,
-    timings, categories and item identities (a RelayHall id or a 32-hex store id), never a title, path or content.
-    `available: false` with a reason when there is no snapshot or it does not validate; `stale: true` when the daemon
-    has not written it for PROCESSING_STALE_SECONDS (the daemon is down or stuck)."""
-    from .processing_status import default_path
-    path = default_path(cas_root) if cas_root is not None else None
-    if path is None:
+def _processing_time(value, *, optional=False):
+    if optional and value is None:
+        return None
+    safe = _safe_iso(value)
+    if safe is None or not _ISO_RE.fullmatch(safe):
+        raise StatsContract()
+    result = datetime.datetime.fromisoformat(safe.replace("Z", "+00:00"))
+    if result.tzinfo is None:
+        raise StatsContract()
+    return safe
+
+
+def processing_block(cas_root, deployment_id, *, board_items=False, now=None):
+    """Expose operational aggregates on the estate channel. The authenticated Core broker can separately
+    request a bounded Board preview for its own current per-item read checks."""
+    from .processing_status import CATEGORIES, MAX_ITEMS, PIPELINES, SCHEMA, default_path
+
+    path = default_path(cas_root)
+    if path is None or deployment_id is None:
         return {"available": False, "reason": "unsupported"}
     try:
-        with open(path, "rb") as handle:
+        with path.open("rb") as handle:
             raw = handle.read(PROCESSING_MAX_BYTES + 1)
     except FileNotFoundError:
         return {"available": False, "reason": "missing"}
@@ -1033,57 +1042,72 @@ def processing_block(cas_root, *, now=None):
         if len(raw) > PROCESSING_MAX_BYTES:
             raise StatsContract()
         doc = json.loads(raw.decode("utf-8"))
-        if not isinstance(doc, dict) or doc.get("schema") != 1 or doc.get("state") not in ("idle", "working"):
+        if not isinstance(doc, dict) or type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:
             raise StatsContract()
-        updated = _safe_iso(doc.get("updatedAt"))
-        if updated is None:
+        if doc.get("deployment") != str(deployment_id) or doc.get("state") not in ("idle", "working"):
             raise StatsContract()
+        updated = _processing_time(doc.get("updatedAt"))
         updated_at = datetime.datetime.fromisoformat(updated.replace("Z", "+00:00"))
         age = ((now or datetime.datetime.now(datetime.timezone.utc)) - updated_at).total_seconds()
+        if age < -PROCESSING_STALE_SECONDS:
+            raise StatsContract()
+        stale = age > PROCESSING_STALE_SECONDS
         pipelines = []
-        raw_pipes = {p.get("name"): p for p in doc.get("pipelines") or [] if isinstance(p, dict)}
-        for name in _PROCESSING_PIPELINES:
-            p = raw_pipes.get(name) or {}
-            spi = p.get("secondsPerItem", 0)
-            if type(spi) not in (int, float) or not math.isfinite(spi) or spi < 0:
+        raw_pipes = doc["pipelines"]
+        if not isinstance(raw_pipes, list) or len(raw_pipes) != len(PIPELINES):
+            raise StatsContract()
+        for name, pipeline in zip(PIPELINES, raw_pipes):
+            if not isinstance(pipeline, dict) or pipeline.get("name") != name:
+                raise StatsContract()
+            spi = pipeline.get("secondsPerItem")
+            if type(spi) not in (int, float) or not 0 <= spi <= _MAX_WIRE_INTEGER:
                 raise StatsContract()
             pipelines.append({
                 "name": name,
-                **{k: _nonneg(p.get(k, 0)) for k in ("queued", "running", "retrying", "failed", "done",
-                                                      "completedLastHour", "etaSeconds")},
+                **{k: _nonneg(pipeline[k]) for k in ("queued", "running", "retrying", "failed", "done",
+                                                     "completedLastHour", "etaSeconds")},
                 "secondsPerItem": round(float(spi), 2),
-                "oldestPendingAt": _safe_iso(p.get("oldestPendingAt")) if p.get("oldestPendingAt") else None,
+                "oldestPendingAt": _processing_time(pipeline.get("oldestPendingAt"), optional=True),
             })
-        inv = doc.get("inventory") if isinstance(doc.get("inventory"), dict) else {}
+        inventory = doc["inventory"]
+        if not isinstance(inventory, dict):
+            raise StatsContract()
+        raw_categories = inventory["byCategory"]
+        if not isinstance(raw_categories, list) or len(raw_categories) > len(CATEGORIES):
+            raise StatsContract()
         categories = []
-        for c in inv.get("byCategory") or []:
-            if not isinstance(c, dict) or not isinstance(c.get("category"), str) or \
-                    not _PROCESSING_CATEGORY.match(c["category"]):
+        seen_categories = set()
+        for category in raw_categories:
+            name = category["category"]
+            if name not in CATEGORIES or name in seen_categories:
                 raise StatsContract()
-            categories.append({"category": c["category"], "items": _nonneg(c.get("items", 0)),
-                               "chunks": _nonneg(c.get("chunks", 0)), "vectors": _nonneg(c.get("vectors", 0))})
+            seen_categories.add(name)
+            categories.append({"category": name, **{k: _nonneg(category[k]) for k in ("items", "chunks", "vectors")}})
         items = []
-        for it in (doc.get("items") or [])[:200]:
-            if not isinstance(it, dict) or it.get("kind") not in _PROCESSING_KINDS or \
-                    not isinstance(it.get("id"), str) or not _PROCESSING_ID.match(it["id"]):
+        if board_items and not stale:
+            raw_items = doc["items"]
+            if not isinstance(raw_items, list) or len(raw_items) > MAX_ITEMS:
                 raise StatsContract()
-            items.append({"kind": it["kind"], "id": it["id"], "version": _nonneg(it.get("version", 0)),
-                          "updatedAt": _safe_iso(it.get("updatedAt")) if it.get("updatedAt") else None,
-                          "chunks": _nonneg(it.get("chunks", 0)), "vectors": _nonneg(it.get("vectors", 0))})
+            for item in raw_items:
+                kind, ident = item["kind"], item["id"]
+                if kind not in ("report", "task") or not isinstance(ident, str) or not _PROCESSING_ID.fullmatch(ident):
+                    raise StatsContract()
+                items.append({"kind": kind, "id": ident, "updatedAt": _processing_time(item["updatedAt"]),
+                              **{k: _nonneg(item[k]) for k in ("version", "chunks", "vectors")}})
         return {
             "available": True,
             "updatedAt": updated,
-            "stale": age > PROCESSING_STALE_SECONDS,
+            "stale": stale,
             "state": doc["state"],
-            "pending": _nonneg(doc.get("pending", 0)),
-            "etaSeconds": _nonneg(doc.get("etaSeconds", 0)),
+            "pending": _nonneg(doc["pending"]),
+            "etaSeconds": _nonneg(doc["etaSeconds"]),
             "pipelines": pipelines,
-            "inventory": {"items": _nonneg(inv.get("items", 0)), "chunks": _nonneg(inv.get("chunks", 0)),
-                          "vectors": _nonneg(inv.get("vectors", 0)), "byCategory": categories},
+            "inventory": {**{k: _nonneg(inventory[k]) for k in ("items", "chunks", "vectors")},
+                          "byCategory": categories},
             "items": items,
-            "itemsTruncated": doc.get("itemsTruncated") is True,
+            "itemsTruncated": False,
         }
-    except (StatsContract, ValueError, TypeError, UnicodeDecodeError):
+    except (StatsContract, ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError):
         return {"available": False, "reason": "invalid"}
 
 
@@ -1103,7 +1127,8 @@ def _native_pg_stats_source(service):
 def _handle_estate_v3(service, governor, r):
     growth_opts = _parse_growth_opts(r.get("growth"))
     want_processing = r.get("processing", False)
-    if type(want_processing) is not bool:
+    want_board_items = r.get("processing_board_items", False)
+    if type(want_processing) is not bool or type(want_board_items) is not bool or (want_board_items and not want_processing):
         raise ValueError("processing")
     source = _native_pg_stats_source(service)
     if source is not None:
@@ -1120,7 +1145,13 @@ def _handle_estate_v3(service, governor, r):
         "digestion": digestion,
     }
     if want_processing:
-        result["processing"] = processing_block(getattr(source, "cas", None) if source is not None else None)
+        if source is None:
+            result["processing"] = {"available": False, "reason": "unsupported"}
+        else:
+            result["processing"] = processing_block(getattr(source, "cas", None), source.deployment.id,
+                                                    board_items=want_board_items)
+        if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > MAX_RESPONSE_BYTES:
+            result["processing"] = {"available": False, "reason": "too_large"}
     _check_safe_output(result, is_own=False)
     body_bytes = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(body_bytes) > MAX_RESPONSE_BYTES or len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > MAX_RESPONSE_BYTES:

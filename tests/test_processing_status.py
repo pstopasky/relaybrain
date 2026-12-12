@@ -16,6 +16,7 @@ from relaybrain.ingest import CycleResult
 REPORT = str(uuid.UUID(int=5))
 HEX = "ab" * 16
 NOW = 1_800_000_000.0
+DEPLOYMENT = str(uuid.UUID(int=20))
 
 
 class Clock:
@@ -43,8 +44,8 @@ class Classify(unittest.TestCase):
 
 class Snapshot(unittest.TestCase):
     def snapshot(self, queue=(), inventory=(), throughput=None, cadence=None):
-        return ps.build_snapshot(list(queue), list(inventory), throughput or ps.Throughput(clock=Clock()), now=NOW,
-                                 board_cadence=cadence)
+        return ps.build_snapshot(list(queue), list(inventory), throughput or ps.Throughput(clock=Clock()), deployment_id=DEPLOYMENT,
+                                 now=NOW, board_cadence=cadence)
 
     def test_an_empty_queue_is_idle_with_no_eta(self):
         doc = self.snapshot(queue=[{"pipeline": "board", "queued": 0, "running": 0, "retrying": 0, "failed": 0, "done": 30}])
@@ -83,8 +84,8 @@ class Snapshot(unittest.TestCase):
         self.assertEqual({c["category"]: c["items"] for c in inv["byCategory"]},
                          {"relayhall:report": 1, "relaybrain:document": 1, "relaybrain:document-text": 1})
         self.assertEqual([(i["kind"], i["id"], i["chunks"], i["vectors"]) for i in doc["items"]],
-                         [("report", REPORT, 3, 3), ("document", HEX, 5, 4)])
-        self.assertFalse(doc["itemsTruncated"])
+                         [("report", REPORT, 3, 3)])
+        self.assertNotIn(HEX, json.dumps(doc))
         self.assertNotIn("/", json.dumps(doc["items"]))
 
 
@@ -99,39 +100,75 @@ class Block(unittest.TestCase):
         ps.write_atomic(ps.default_path(self.cas), document)
 
     def good(self):
-        return ps.build_snapshot([{"pipeline": "notes", "queued": 2, "running": 0, "retrying": 0}],
-                                 [{"ref": "note/" + HEX, "publication_version": 1, "created_at": at(5), "chunks": 1,
-                                   "vectors": 1}], ps.Throughput(clock=Clock()), now=NOW)
+        return ps.build_snapshot(
+            [{"pipeline": "board", "queued": 2, "running": 0, "retrying": 0}],
+            [{"ref": "relayhall/report/" + REPORT, "publication_version": 1, "created_at": at(5),
+              "chunks": 1, "vectors": 1}],
+            ps.Throughput(clock=Clock()),
+            deployment_id=DEPLOYMENT, now=NOW,
+        )
 
     def test_a_fresh_snapshot_is_shaped_for_the_estate_view(self):
         self.write(self.good())
-        block = stats_door.processing_block(self.cas, now=at(-10))
+        block = stats_door.processing_block(self.cas, DEPLOYMENT, now=at(-10))
         self.assertEqual((block["available"], block["stale"], block["state"], block["pending"]), (True, False, "working", 2))
-        self.assertEqual(block["items"][0]["kind"], "note")
-        stats_door._check_safe_output(block)                # no path, no slash anywhere
+        self.assertEqual(block["items"], [])
+        self.assertNotIn(REPORT, json.dumps(block))
+        preview = stats_door.processing_block(self.cas, DEPLOYMENT, board_items=True, now=at(-10))
+        self.assertEqual([item["id"] for item in preview["items"]], [REPORT])
+        self.assertFalse(preview["itemsTruncated"])
+        stats_door._check_safe_output(preview)
 
     def test_stale_missing_and_invalid(self):
-        self.assertEqual(stats_door.processing_block(self.cas), {"available": False, "reason": "missing"})
-        self.assertEqual(stats_door.processing_block(None), {"available": False, "reason": "unsupported"})
+        self.assertEqual(stats_door.processing_block(self.cas, DEPLOYMENT), {"available": False, "reason": "missing"})
+        self.assertEqual(stats_door.processing_block(None, DEPLOYMENT), {"available": False, "reason": "unsupported"})
         self.write(self.good())
-        self.assertTrue(stats_door.processing_block(self.cas, now=at(-120))["stale"])
-        for change in ({"schema": 2}, {"state": "busy"}, {"items": [{"kind": "note", "id": "../etc/passwd"}]},
-                       {"items": [{"kind": "secret", "id": HEX}]}, {"pending": -1}):
+        stale = stats_door.processing_block(self.cas, DEPLOYMENT, board_items=True, now=at(-120))
+        self.assertTrue(stale["stale"])
+        self.assertEqual(stale["items"], [])
+        self.assertEqual(stats_door.processing_block(self.cas, REPORT, now=at(-1)),
+                         {"available": False, "reason": "invalid"})
+        for change in ({"schema": 1}, {"state": "busy"}, {"items": [{"kind": "task", "id": REPORT + "\n"}]},
+                       {"items": [{"kind": "note", "id": HEX}]}, {"pending": -1}, {"pending": 2**53},
+                       {"pipelines": []}, {"inventory": {"byCategory": [{"category": "relayhall:restricted"}]}},
+                       {"updatedAt": "2025-01-01"}):
             doc = self.good()
             doc.update(change)
             self.write(doc)
             with self.subTest(change=change):
-                self.assertEqual(stats_door.processing_block(self.cas, now=at(-1)), {"available": False, "reason": "invalid"})
+                self.assertEqual(stats_door.processing_block(self.cas, DEPLOYMENT, board_items=True, now=at(-1)),
+                                 {"available": False, "reason": "invalid"})
 
-    def test_the_block_is_opt_in(self):
-        self.assertIn("processing", stats_door.ESTATE_KEYS_V3_OPT)
-        self.assertNotIn("processing", stats_door.OWN_KEYS_V3_OPT)
+    def test_oversize_and_deep_json_are_unavailable(self):
+        path = ps.default_path(self.cas)
+        path.parent.mkdir()
+        for invalid in (b" " * (stats_door.PROCESSING_MAX_BYTES + 1), b"[" * 3000 + b"]" * 3000):
+            path.write_bytes(invalid)
+            self.assertEqual(stats_door.processing_block(self.cas, DEPLOYMENT, now=at(-1)),
+                             {"available": False, "reason": "invalid"})
+
+    def test_only_estate_v3_with_processing_can_request_board_preview(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        service = SimpleNamespace(guardian=Mock())
+        request = {"protocol_version": 2, "audience": "estate", "stats_version": 3}
+        with patch.object(stats_door, "_native_pg_stats_source", return_value=None):
+            code, body = stats_door.handle(service, None, request)
+            self.assertEqual(code, 200)
+            self.assertNotIn("processing", body)
+            code, body = stats_door.handle(service, None, {**request, "processing": True,
+                                                          "processing_board_items": True})
+            self.assertEqual((code, body["processing"]), (200, {"available": False, "reason": "unsupported"}))
+            for invalid in ({"processing_board_items": True}, {"processing": 1},
+                            {"audience": "own", "processing": True}, {"stats_version": 2, "processing": True}):
+                self.assertEqual(stats_door.handle(service, None, {**request, **invalid})[0], 400)
 
 
 class DaemonHooks(unittest.TestCase):
     def test_finished_items_per_pipeline(self):
         self.assertEqual(runtime_pg_ingest.finished_items("board", CycleResult(outcomes=[("a", "published"), ("b", "unchanged")])), 2)
-        self.assertEqual(runtime_pg_ingest.finished_items("notes", {"completed": 3}), 3)
+        self.assertEqual(runtime_pg_ingest.finished_items("notes", {"completed": 18, "indexed": 3}), 3)
         self.assertEqual(runtime_pg_ingest.finished_items(
             "documents", {"outcomes": [("d", "done"), ("e", "deferred"), ("f", "fanout:2"), ("g", "retry:X")]}), 2)
         self.assertEqual(runtime_pg_ingest.finished_items("board", None), 0)
