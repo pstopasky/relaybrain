@@ -364,6 +364,7 @@ src/relaybrain/lifecycle.py
 src/relaybrain/notes_door.py
 src/relaybrain/ocr_vision_client.py
 src/relaybrain/parsers.py
+src/relaybrain/processing_status.py
 src/relaybrain/query_rules.py
 src/relaybrain/refresh.py
 src/relaybrain/runtime.py
@@ -561,6 +562,7 @@ tests/test_postgres_lexical.py
 tests/test_postgres_readiness.py
 tests/test_postgres_runtime.py
 tests/test_preflight_content_dir.py
+tests/test_processing_status.py
 tests/test_proposal_byte_length_live.py
 tests/test_ratified_0014.py
 tests/test_rb_pg_perf.py
@@ -570,6 +572,7 @@ tests/test_reason_truth.py
 tests/test_reboot_drill.py
 tests/test_reembedding.py
 tests/test_reembedding_live.py
+tests/test_relayhall_board_ingest.py
 tests/test_retrieval_reason_vocabulary.py
 tests/test_rm4_codemap_live.py
 tests/test_rollback_verifier.py
