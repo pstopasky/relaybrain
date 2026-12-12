@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
 
@@ -57,7 +58,7 @@ class Fixture(unittest.TestCase):
                 "credential_ref": REF,
                 "secret_files": {REF: self._secret("board.pw", self.token)},
                 "projects": [{"id": PROJECT, "name": "Alpha", "compartment": PROJECT}],
-                "shared_visibilities": ["default", "private"],
+                "shared_visibilities": ["default"],
                 "state_file": str(self.base / "relayhall-state.json"),
                 "poll_seconds": 30,
             }
@@ -79,7 +80,7 @@ class SourceConfiguration(Fixture):
         source = cfg.relayhall_source
         self.assertEqual(source.base_url, "http://relayhall-backend:3001")
         self.assertEqual(source.kinds, (relayhall.REPORT_KIND, relayhall.TASK_KIND))
-        self.assertEqual(source.shared_visibilities, ("default", "private"))
+        self.assertEqual(source.shared_visibilities, ("default",))
         self.assertEqual((source.poll_seconds, source.batch), (30.0, 10))
         self.assertEqual(source.resolve_secret(REF), self.token)
         self.assertNotIn(self.token, repr(cfg) + repr(source))
@@ -92,6 +93,9 @@ class SourceConfiguration(Fixture):
             "plain http to a host the operator did not name": {"plain_http_hosts": None},
             "credential reference without its file": {"credential_ref": "secret-ref:relayhall/other"},
             "inline credential": {"token": "x"},
+            "empty url userinfo": {"base_url": "https://@core.example.invalid"},
+            "invalid port": {"base_url": "https://core.example.invalid:65536"},
+            "url containing a newline": {"base_url": "https://core.example.invalid\n"},
             "unknown kind": {"kinds": ["relayhall-phase"]},
             "empty visibility allowlist": {"shared_visibilities": []},
             "project id not a uuid": {"projects": [{"id": "alpha", "name": "Alpha", "compartment": "c"}]},
@@ -109,14 +113,16 @@ class SourceConfiguration(Fixture):
         with self.assertRaises(deployment_config.ConfigRefused):
             deployment_config.load_ingest_config(self.config(embedding=False))
 
-    def test_auto_projects_and_resync(self):
-        source = deployment_config.load_ingest_config(self.config(projects="auto")).relayhall_source
-        self.assertEqual((source.projects, source.resync_seconds), ("auto", 21600))
-        self.assertEqual(deployment_config.load_ingest_config(self.config(resync_seconds=0)).relayhall_source.resync_seconds, 0)
-        for value in ("all", 30, 700000, 3600.5):
-            with self.subTest(value=value), self.assertRaises(deployment_config.ConfigRefused):
-                deployment_config.load_ingest_config(self.config(**({"projects": value} if isinstance(value, str)
-                                                                    else {"resync_seconds": value})))
+    def test_automatic_project_admission_private_visibility_and_disabled_resync_are_refused(self):
+        for change in (
+            {"projects": "auto"},
+            {"projects": [{"id": PROJECT, "name": "Alpha", "compartment": str(uuid.UUID(int=9))}]},
+            {"shared_visibilities": ["default", "private"]},
+            {"resync_seconds": 0},
+        ):
+            with self.subTest(change=change), self.assertRaises(deployment_config.ConfigRefused):
+                deployment_config.load_ingest_config(self.config(**change))
+        self.assertEqual(deployment_config.load_ingest_config(self.config()).relayhall_source.resync_seconds, 21600)
 
 
 class BoardWorker(Fixture):
@@ -136,7 +142,7 @@ class BoardWorker(Fixture):
         self.assertIsInstance(board, ingest.IngestWorker)
         self.assertIs(board.pipeline, worker.pipeline)
         self.assertEqual(board.source.kinds, (relayhall.TASK_KIND,))
-        self.assertEqual(board.source.policy.shared_visibilities, ("default", "private"))
+        self.assertEqual(board.source.policy.shared_visibilities, ("default",))
         self.assertEqual(board.source.projects.by_id[PROJECT].compartment, PROJECT)
         self.assertEqual(board.source.client.base, "http://relayhall-backend:3001")
         self.assertEqual((board.poll_seconds, board.batch), (30.0, 25))
@@ -147,12 +153,6 @@ class BoardWorker(Fixture):
         worker = runtime_pg_ingest.build_worker(cfg, object(), digester_client=self.Digester(), context=self.context())
         self.assertIsNone(worker.board_ingest)
 
-    def test_auto_projects_build_a_self_refreshing_map(self):
-        cfg = deployment_config.load_ingest_config(self.config(projects="auto", resync_seconds=3600))
-        board = runtime_pg_ingest.build_worker(cfg, object(), digester_client=self.Digester(),
-                                               context=self.context()).board_ingest
-        self.assertIsInstance(board.source.projects, relayhall.AutoProjectMap)
-        self.assertEqual((board.resync_seconds, board.next_resync_at), (3600, 0.0))
 
 
 class Listing:
@@ -169,33 +169,6 @@ class Listing:
         return "x"
 
 
-class AutoProjects(unittest.TestCase):
-    A, B, C = (str(uuid.UUID(int=n)) for n in (11, 12, 13))
-
-    def test_every_listed_project_maps_to_the_compartment_named_by_its_id(self):
-        auto = relayhall.AutoProjectMap(Listing({"/projects": (200, {"projects": [
-            {"id": self.A, "name": "Alpha"}, {"id": self.B, "name": "Twin"}, {"id": self.C, "name": "Twin"}]})}))
-        auto.refresh()
-        self.assertEqual({p: auto.by_id[p].compartment for p in auto.by_id}, {self.A: self.A, self.B: self.B, self.C: self.C})
-        self.assertEqual(set(auto.by_name), {"Alpha"})       # an ambiguous name maps no Task
-
-    def test_a_refused_listing_keeps_nothing_and_fails_the_pass(self):
-        for answer in ((403, None), (200, {"projects": "no"})):
-            auto = relayhall.AutoProjectMap(Listing({"/projects": answer}))
-            with self.subTest(answer=answer), self.assertRaises(relayhall.ConnectorError):
-                auto.refresh()
-
-    def test_items_follow_the_refreshed_map(self):
-        listing = Listing({"/projects": (200, {"projects": [{"id": self.A, "name": "Alpha"}]}),
-                           "/reports": (200, {"reports": []}), "/tasks": (200, {"tasks": []})})
-        auto = relayhall.AutoProjectMap(listing)
-        source = relayhall.RelayHallSource(listing, auto, relayhall.Policy(shared_visibilities=("default", "private")))
-        source.changes({})
-        self.assertEqual(listing.paths[0], "/projects")      # refreshed before the listings
-        report = {"id": str(uuid.uuid4()), "title": "R", "project_id": self.A, "visibility": "private", "content": "x"}
-        self.assertEqual(relayhall.report_item(report, auto, source.policy).compartment, self.A)
-        report["project_id"] = self.B                          # not listed (archived, or not readable): withdrawn
-        self.assertEqual(relayhall.report_item(report, auto, source.policy).reason, "withdrawn")
 
 
 class Board:
@@ -204,6 +177,7 @@ class Board:
     def __init__(self, raises=None, result=None):
         self.poll_seconds, self.batch, self.next_at = 60.0, 7, 0.0
         self.raises, self.result, self.cycles = raises, result or ingest.CycleResult(), []
+        self.source = mock.Mock()
 
     def cycle(self, limit):
         self.cycles.append(limit)
@@ -230,13 +204,15 @@ class BoardPass(unittest.TestCase):
     def test_a_source_refusal_is_logged_by_class_and_never_stops_the_daemon(self):
         board, lines = Board(raises=relayhall.ConnectorError("status 503")), []
         self.assertIsNone(runtime_pg_ingest.run_board_ingest(Holder(board), 0.0, lines.append))
-        self.assertEqual(lines, ["relaybrain-pg-ingest: relayhall source refused this pass (ConnectorError: status 503)\n"])
+        self.assertEqual(lines, ["relaybrain-pg-ingest: relayhall source refused this pass (ConnectorError)\n"])
         self.assertEqual(board.next_at, 60.0)          # retried on the next cadence, not in a tight loop
 
     def test_a_lost_connection_propagates(self):
-        import psycopg
-        board = Board(raises=psycopg.OperationalError("server closed the connection unexpectedly"))
-        with self.assertRaises(psycopg.OperationalError):
+        class OperationalError(Exception):
+            pass
+
+        board = Board(raises=OperationalError("server closed the connection unexpectedly"))
+        with self.assertRaises(OperationalError):
             runtime_pg_ingest.run_board_ingest(Holder(board), 0.0, lambda line: None)
 
     def test_outcomes_are_summarised_without_content(self):
@@ -246,34 +222,80 @@ class BoardPass(unittest.TestCase):
         lines = []
         runtime_pg_ingest.run_board_ingest(Holder(Board(result=result)), 0.0, lines.append)
         self.assertEqual(lines, ['relaybrain-pg-ingest: relayhall source seen=3 enqueued=2 '
-                                 'outcomes={"published": 1, "refused:withdrawn": 1} failed=["ConnectorError"]\n'])
+                                 'outcomes={"published": 1, "refused": 1} failed=["ConnectorError"]\n'])
 
     def test_no_board_worker_is_a_noop(self):
         self.assertIsNone(runtime_pg_ingest.run_board_ingest(Holder(None), 0.0))
 
-    def test_resync_re_enqueues_every_listed_item_under_a_resync_marker_on_its_own_cadence(self):
-        listed = [relayhall.Change(relayhall.TASK_KIND, str(uuid.UUID(int=1)), "2026-12-10T00:00:00Z")]
+    def test_unqualified_source_never_polls_or_publishes(self):
+        board = Board()
+        board.source.check_publication_contract.side_effect = relayhall.ConnectorError("untrusted diagnostic")
+        lines = []
+        self.assertIsNone(runtime_pg_ingest.run_board_ingest(Holder(board), 0.0, lines.append))
+        self.assertEqual(board.cycles, [])
+        self.assertEqual(lines, ["relaybrain-pg-ingest: relayhall source refused this pass (ConnectorError)\n"])
 
-        class Source:
-            def __init__(self):
-                self.states = []
+    def test_resync_checks_old_live_refs_missing_from_list_and_deduplicates_listed_refs(self):
+        from types import SimpleNamespace
 
-            def changes(self, state):
-                self.states.append(state)
-                return listed, {"ignored": "watermarks"}
+        present = str(uuid.UUID(int=1))
+        missing = str(uuid.UUID(int=2))
+        listed = relayhall.Change(relayhall.TASK_KIND, present, "2026-12-10T00:00:00Z")
+        source = mock.Mock(kinds=(relayhall.TASK_KIND, relayhall.REPORT_KIND))
+        source.changes.return_value = ([listed, listed], {})
+        board = runtime_pg_ingest.BoardIngestWorker(None, SimpleNamespace(deployment_id=PROJECT), source, None, owner="test")
+        board.enqueue = mock.Mock(return_value=2)
 
-        board, enqueued = Board(), []
-        board.source, board.resync_seconds, board.next_resync_at = Source(), 3600, 0.0
-        board.enqueue = lambda changes: enqueued.append(list(changes)) or len(changes)
-        holder, lines = Holder(board), []
-        runtime_pg_ingest.run_board_ingest(holder, 0.0, lines.append, wall_clock=lambda: "S1")
-        runtime_pg_ingest.run_board_ingest(holder, 60.0, lines.append, wall_clock=lambda: "S2")      # poll only
-        runtime_pg_ingest.run_board_ingest(holder, 3600.0, lines.append, wall_clock=lambda: "S3")
-        self.assertEqual(board.source.states, [{}, {}])        # from the start, never the stored watermarks
-        self.assertEqual([[c.marker for c in batch] for batch in enqueued],
-                         [["2026-12-10T00:00:00Z#resync:S1"], ["2026-12-10T00:00:00Z#resync:S3"]])
-        self.assertEqual(len(board.cycles), 3)
-        self.assertIn("enqueued=1", lines[0])
+        def rows(fn):
+            tx = mock.Mock()
+            tx.execute.return_value.fetchone.side_effect = [
+                {"ref": "relayhall/task/" + present}, {"ref": "relayhall/report/" + missing}, None,
+            ]
+            result = fn(tx)
+            self.assertEqual(tx.execute.call_args.args[1], (PROJECT,))
+            return result
+
+        board._tx = rows
+        self.assertEqual(board.resync("test-stamp"), 2)
+        source.changes.assert_called_once_with({})
+        self.assertEqual(board.enqueue.call_args.args[0], [
+            relayhall.Change(relayhall.TASK_KIND, present, "2026-12-10T00:00:00Z#resync:test-stamp"),
+            relayhall.Change(relayhall.REPORT_KIND, missing, "recheck#resync:test-stamp"),
+        ])
+
+
+class PublicationEligibility(unittest.TestCase):
+    def test_per_item_proof_is_required_and_private_and_mismatched_projects_withdraw(self):
+        other = str(uuid.UUID(int=9))
+        item_id = str(uuid.UUID(int=8))
+        proof = {"protocolVersion": 1, "audience": "project", "projectId": PROJECT}
+        task = {"id": item_id, "project": "Alpha", "title": "Synthetic task", "boardPublication": proof}
+        report = {"id": item_id, "project_id": PROJECT, "title": "Synthetic report", "visibility": "default",
+                  "boardPublication": proof}
+        client = Listing({
+            relayhall.PUBLICATION_CONTRACT_PATH: (200, relayhall.PUBLICATION_CONTRACT),
+            "/tasks/" + item_id: (200, {"task": task}),
+            "/reports/" + item_id: (200, {"report": report}),
+        })
+        source = relayhall.RelayHallSource(client, relayhall.ProjectMap([relayhall.Project(PROJECT, "Alpha", PROJECT)]),
+                                          require_publication=True)
+        source.check_publication_contract()
+        task_effect, report_effect = f"{relayhall.TASK_KIND}/{item_id}", f"{relayhall.REPORT_KIND}/{item_id}"
+        self.assertEqual(source.fetch(task_effect).compartment, PROJECT)
+        self.assertEqual(source.fetch(report_effect).compartment, PROJECT)
+        for change in (None, {**proof, "protocolVersion": True}, {**proof, "projectId": other}):
+            task["boardPublication"] = change
+            self.assertEqual(source.fetch(task_effect).reason, "withdrawn")
+        for visibility in ("private", None):
+            report["visibility"] = visibility
+            self.assertEqual(source.fetch(report_effect).reason, "withdrawn")
+        report["visibility"], report["project_id"] = "default", other
+        self.assertEqual(source.fetch(report_effect).reason, "withdrawn")
+        client.answers["/reports/" + item_id] = (404, None)
+        self.assertEqual(source.fetch(report_effect).reason, "absent")
+        client.answers[relayhall.PUBLICATION_CONTRACT_PATH] = (404, None)
+        with self.assertRaises(relayhall.ConnectorError):
+            source.check_publication_contract()
 
 
 class TaskRendering(unittest.TestCase):

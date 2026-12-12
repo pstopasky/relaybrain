@@ -697,23 +697,22 @@ def _relayhall_source_config(value):
         read_password_file(path,"relayhall_source.secret_files")      # readable and well-formed now; read again at use
         pairs.append((name,path))
     rows=d["projects"]
-    if rows=="auto":
-        projects="auto"
-    else:
-        _require(type(rows) is list and 1<=len(rows)<=256,"relayhall_source.projects must be \"auto\" or a list")
-        projects=[]
-        for row in rows:
-            p=_object(row,"relayhall_source.projects item",("id","name","compartment"))
-            projects.append((_uuid(p["id"],"relayhall_source.projects id"),_text(p["name"],"relayhall_source.projects name",256),
-                _text(p["compartment"],"relayhall_source.projects compartment",256)))
-        try:connector.ProjectMap([connector.Project(*p) for p in projects])
-        except ValueError as error:raise ConfigRefused("relayhall_source."+str(error)) from None
-        projects=tuple(projects)
+    _require(type(rows) is list and 1<=len(rows)<=256,"relayhall_source.projects requires an explicit list")
+    projects=[]
+    for row in rows:
+        p=_object(row,"relayhall_source.projects item",("id","name","compartment"))
+        project=_uuid(p["id"],"relayhall_source.projects id")
+        _require(p["compartment"]==project,"relayhall_source project compartment must match its project id")
+        projects.append((project,_text(p["name"],"relayhall_source.projects name",256),project))
+    try:connector.ProjectMap([connector.Project(*p) for p in projects])
+    except ValueError as error:raise ConfigRefused("relayhall_source."+str(error)) from None
+    projects=tuple(projects)
     kinds=_text_list(d.get("kinds"),"relayhall_source.kinds",2,"relayhall-(report|task)",(connector.REPORT_KIND,connector.TASK_KIND))
     _require(len(kinds)>=1,"relayhall_source.kinds")
     visibilities=_text_list(d.get("shared_visibilities"),"relayhall_source.shared_visibilities",8,"[a-z0-9_-]{1,32}",
         connector.SHARED_VISIBILITIES)
-    _require(len(visibilities)>=1,"relayhall_source.shared_visibilities")
+    _require(bool(visibilities) and set(visibilities)<=set(connector.SHARED_VISIBILITIES),
+        "relayhall_source.shared_visibilities may only narrow shared Report visibility")
     markers=_text_list(d.get("private_markers"),"relayhall_source.private_markers",64,r"[^\x00-\x1f]{1,128}",())
     ca=d.get("ca_file")
     if ca is not None:
@@ -723,7 +722,7 @@ def _relayhall_source_config(value):
     poll=_number(d.get("poll_seconds",60),"relayhall_source.poll_seconds",5,86400)
     batch=_int(d.get("batch",10),"relayhall_source.batch",1,100)
     resync=d.get("resync_seconds",21600)
-    _require(resync==0 or (type(resync) is int and 600<=resync<=604800),"relayhall_source.resync_seconds (0, or 600 to 604800)")
+    _require(type(resync) is int and 600<=resync<=604800,"relayhall_source.resync_seconds (600 to 604800)")
     return RelayHallSourceConfig(base.rstrip("/"),ref,tuple(pairs),projects,kinds,visibilities,markers,hosts,ca,state,
         float(poll),batch,resync)
 

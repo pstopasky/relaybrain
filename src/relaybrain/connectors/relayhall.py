@@ -45,6 +45,8 @@ CATEGORIES = {REPORT_KIND: 'relayhall:report', TASK_KIND: 'relayhall:task'}
 REF_PREFIX = {REPORT_KIND: 'relayhall/report/', TASK_KIND: 'relayhall/task/'}
 SHARED_VISIBILITIES = ('default',)
 LOOPBACK_NAMES = ('localhost',)
+PUBLICATION_CONTRACT_PATH = '/board-publication/contract'
+PUBLICATION_CONTRACT = {'protocolVersion': 1, 'audience': 'project', 'releaseAuthorization': 'current'}
 
 
 class ConnectorError(Exception):
@@ -73,14 +75,18 @@ def check_base(base_url: object, plain_http_hosts=()) -> str:
     """The API base: https, or http to a loopback host or to a host the operator named in `plain_http_hosts` (a
     container-private name such as the core's compose service, reachable only on the deployment's own network); no
     query, fragment or credentials in it."""
-    if not isinstance(base_url, str) or len(base_url) > 512:
+    if not isinstance(base_url, str) or len(base_url) > 512 or any(c.isspace() or ord(c) < 32 for c in base_url):
         raise ConnectorError('base url')
-    parts = urllib.parse.urlsplit(base_url)
-    if parts.scheme not in ('https', 'http') or not parts.hostname or parts.query or parts.fragment or parts.username \
-            or parts.password:
+    try:
+        parts = urllib.parse.urlsplit(base_url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise ConnectorError('base url') from None
+    if (parts.scheme not in ('https', 'http') or not host or port == 0 or parts.query or parts.fragment
+            or parts.username is not None or parts.password is not None):
         raise ConnectorError('base url')
     allowed = {h.lower() for h in plain_http_hosts if isinstance(h, str) and h}
-    if parts.scheme == 'http' and not _loopback(parts.hostname) and parts.hostname.lower() not in allowed:
+    if parts.scheme == 'http' and not _loopback(host) and host.lower() not in allowed:
         raise ConnectorError('plain http only to a loopback or operator-named host')
     return base_url.rstrip('/')
 
@@ -100,8 +106,9 @@ class RelayHallClient:
             context = context or ssl.create_default_context()
             if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
                 raise ConnectorError('a verifying TLS context is required')
-        self.opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=context)
-                                                  if context is not None else urllib.request.HTTPSHandler())
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPSHandler(context=context),
+        )
         self.timeout = timeout
         self.pause = pause
         self.sleep = sleep
@@ -182,36 +189,6 @@ class ProjectMap:
         if not isinstance(rows, list):
             raise ValueError('project map shape')
         return cls([Project(r.get('id'), r.get('name'), r.get('compartment')) if isinstance(r, dict) else None for r in rows])
-
-
-class AutoProjectMap:
-    """Every core project the connector's credential can read (`projects:read`), each mapped to the project Compartment
-    whose stable_id is the project's id: the naming of the core's own lifecycle exporter, so a project created later is
-    picked up without editing the configuration. Refreshed before every poll from GET /projects (archived projects are
-    not listed, so their items become withdrawn tombstones and leave search). Fail closed both ways: a project whose
-    Compartment is not active in the store is Withheld by publication, and two projects sharing one name drop that name
-    (Tasks carry only the name), so their Tasks are withdrawn rather than published into the wrong Compartment."""
-
-    def __init__(self, client: 'RelayHallClient'):
-        self.client = client
-        self.by_id, self.by_name = {}, {}
-
-    def refresh(self) -> None:
-        status, payload = self.client.get('/projects')
-        if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get('projects'), list):
-            raise ConnectorError('projects listing')
-        by_id, names = {}, {}
-        for row in payload['projects']:
-            if not isinstance(row, dict):
-                continue
-            project_id, name = _id(row.get('id')), row.get('name')
-            if not isinstance(name, str) or not 0 < len(name) <= 256:
-                continue
-            project = Project(project_id, name, project_id)
-            by_id[project_id] = project
-            names.setdefault(name, []).append(project)
-        self.by_id = by_id
-        self.by_name = {name: found[0] for name, found in names.items() if len(found) == 1}
 
 
 @dataclass(frozen=True)
@@ -346,13 +323,41 @@ class RelayHallSource:
     """Reports and Tasks of one core, under one credential, mapped through one project map."""
 
     def __init__(self, client: RelayHallClient, projects: ProjectMap, policy: Policy = Policy(), *,
-                 kinds=(REPORT_KIND, TASK_KIND), overlap_seconds: int = OVERLAP_SECONDS, max_pages: int = 1000):
+                 kinds=(REPORT_KIND, TASK_KIND), overlap_seconds: int = OVERLAP_SECONDS, max_pages: int = 1000,
+                 require_publication: bool = False):
         self.client, self.projects, self.policy = client, projects, policy
         if not set(kinds) <= {REPORT_KIND, TASK_KIND} or not kinds:
             raise ValueError('kinds')
         self.kinds = tuple(kinds)
         self.overlap = datetime.timedelta(seconds=overlap_seconds)
         self.max_pages = max_pages
+        self.require_publication = require_publication
+
+    def check_publication_contract(self) -> None:
+        if not self.require_publication:
+            return
+        status, body = self.client.get(PUBLICATION_CONTRACT_PATH)
+        if status != 200 or not isinstance(body, dict) or type(body.get("protocolVersion")) is not int or \
+                body != PUBLICATION_CONTRACT:
+            raise ConnectorError('board publication contract unavailable')
+
+    def _publication_project(self, row, kind):
+        """The Core's project-audience decision is separate from the connector's right to fetch the item."""
+        if not self.require_publication:
+            return self.projects
+        proof = row.get("boardPublication")
+        if not isinstance(proof, dict) or set(proof) != {"protocolVersion", "audience", "projectId"} or \
+                type(proof["protocolVersion"]) is not int or proof["protocolVersion"] != 1 or proof["audience"] != "project":
+            return ProjectMap([])
+        project_id = proof["projectId"]
+        if not isinstance(project_id, str):
+            return ProjectMap([])
+        project = self.projects.by_id.get(project_id)
+        if project is None or project.id != project.compartment:
+            return ProjectMap([])
+        if kind == REPORT_KIND and row.get("project_id") != project_id:
+            return ProjectMap([])
+        return ProjectMap([project])
 
     def _rows(self, payload, key):
         if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
@@ -413,11 +418,7 @@ class RelayHallSource:
         return ordered, (_iso(newest) if newest is not None else watermark)
 
     def changes(self, state: dict):
-        """(changes, new state) for every configured kind; `state` maps kind -> watermark (or is empty). A project map
-        that refreshes itself (AutoProjectMap) is refreshed first, so this poll's fetches see the core's projects now."""
-        refresh = getattr(self.projects, 'refresh', None)
-        if refresh is not None:
-            refresh()
+        """(changes, new state) for every configured kind; state stores the watermarks."""
         state = dict(state or {})
         out = []
         for kind in self.kinds:
@@ -440,11 +441,14 @@ class RelayHallSource:
             row = payload.get('report') if isinstance(payload, dict) else None
             if not isinstance(row, dict) or _id(row.get('id')) != item:
                 raise ConnectorError('response shape')
-            return report_item(row, self.projects, self.policy, credential)
+            projects = self._publication_project(row, kind)
+            if self.require_publication and row.get("visibility") not in SHARED_VISIBILITIES:
+                projects = ProjectMap([])
+            return report_item(row, projects, self.policy, credential)
         status, payload = self.client.get('/tasks/' + item)
         if status == 404:
             return Tombstone(REF_PREFIX[kind] + item, 'absent')
         row = payload.get('task') if isinstance(payload, dict) and isinstance(payload.get('task'), dict) else payload
         if not isinstance(row, dict) or _id(row.get('id')) != item:
             raise ConnectorError('response shape')
-        return task_item(row, self.projects, self.policy, credential)
+        return task_item(row, self._publication_project(row, kind), self.policy, credential)

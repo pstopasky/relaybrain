@@ -110,24 +110,23 @@ moves only after the enqueue committed), `work` (claims only `ingest/<deployment
 under the job's fence; a refusal that will not change completes the job without a write; anything else fails it with
 bounded backoff). The queue holds no content, so nothing an erasure must find waits in it.
 
-## Running the source in the ingest daemon (`relayhall_source`)
+## Board source in the ingest daemon
 
-`relaybrain-pg-ingest` runs the Reports and Tasks source beside document digestion and note indexing when
-`config/ingest.json` has a `relayhall_source` block (`foundation/postgres/deployment_config.py`,
-`runtime_pg_ingest.build_board_ingest`). It shares the daemon's connection, `relaybrain_ingest` login and S2 pipeline, so
-the block requires the `embedding` block. Each pass (`IngestWorker.cycle`) runs on its own cadence: a source or
-publication refusal is logged by class only (never the core's text or the credential) and is retried on the next pass;
-it never stops document digestion. A lost database connection still ends the daemon (exit 4) so it is restarted.
+Board ingestion is off unless the operator supplies a `relayhall_source` block with explicit project IDs. An installation
+without that block keeps its existing ingestion behavior. The Board worker shares the deployment's ingestion login and
+embedding pipeline. A source refusal logs the exception class and leaves document and note processing running. A lost
+database connection still terminates the daemon so its supervisor can restart it.
 
 ```json
 "relayhall_source": {
-  "base_url": "http://relayhall-backend:3001",
-  "plain_http_hosts": ["relayhall-backend"],
+  "base_url": "https://core.example.invalid/api",
   "credential_ref": "secret-ref:relayhall/board-ingest",
-  "secret_files": {"secret-ref:relayhall/board-ingest": "/var/lib/relaybrain/secrets/relayhall-board-ingest.pw"},
-  "projects": "auto",
+  "secret_files": {"secret-ref:relayhall/board-ingest": "/var/lib/relaybrain/secrets/board-ingest"},
+  "projects": [
+    {"id": "00000000-0000-4000-8000-000000000001", "name": "Example",
+     "compartment": "00000000-0000-4000-8000-000000000001"}
+  ],
   "shared_visibilities": ["default"],
-  "private_markers": [],
   "kinds": ["relayhall-report", "relayhall-task"],
   "state_file": "/var/lib/relaybrain/relayhall-ingest-state.json",
   "poll_seconds": 60,
@@ -136,31 +135,50 @@ it never stops document digestion. A lost database connection still ends the dae
 }
 ```
 
-- `base_url` is the core API root (the backend itself serves `/reports` and `/tasks`; behind the dashboard's proxy it
-  is `https://<host>/api`). It must be https, or plain http to a loopback host or to a host listed in
-  `plain_http_hosts`: name only a host reachable on the deployment's own network, such as the core's compose service.
-- The credential is the connector's own (`reports:read`, `tasks:read`, and `projects:read` for `"auto"` projects only):
-  register a Connector in the core, issue it a credential with those scopes, and write it to a file owned by the
-  ingest user with mode 0600. It is read at each request and never logged.
-- `projects` is the operator's project map. `"auto"` (`connectors.relayhall.AutoProjectMap`) maps every project the
-  credential can list (GET /projects, refreshed before every poll) to the project Compartment whose stable_id is the
-  project id, the core lifecycle exporter's naming, so a new project needs no configuration change; an explicit list
-  of `{id, name, compartment}` names them one by one. A core project with no entry is withheld (a `withdrawn`
-  tombstone), and so is
-  a Report whose visibility is not in `shared_visibilities` (default `["default"]`). Adding `private` publishes the
-  project's private Reports into the project Compartment, whose readers the lifecycle snapshot decides: add it only when
-  the core's own readers of the project's private Reports (project grants, owners, administrators) are that audience.
-- `state_file` holds the watermarks (written atomically); its directory must exist and be writable by the ingest user.
-  Losing it costs one full re-poll, which enqueues nothing new.
-- `poll_seconds` (5 to 86,400, default 60) is the pass cadence; `batch` (1 to 100, default 10) caps the jobs one pass
-  publishes.
-- `resync_seconds` (600 to 604,800, default 21,600; 0 turns it off): on the first pass after a start and then on this
-  cadence, every item the core lists is enqueued again under a marker naming the resync. An item refused while its
-  project Compartment was not yet active in the store (a project and its Tasks created together, before the lifecycle
-  snapshot arrived) is then published without waiting for an upstream edit; an unchanged item answers `unchanged`.
-- In `solo-compose` the ingest container sits on the internal network only, so it must also join the core network and
-  mount the credential file. The core's descriptor must list `relayhall:report` and `relayhall:task` in its categories,
-  or the core drops the results (`invalidResults`).
+Use a separate connector with read scopes for the configured object types. Its credential file is read on each request.
+Use verifying HTTPS. Plain HTTP is permitted on loopback or to an explicitly named host on the deployment's private
+network. Keep the watermark file in a writable directory unique to this source. Its replacement is atomic and
+re-reading an unchanged marker derives the same job ID. The interval for Board polls is 5 to 86,400 seconds. Each
+pass claims at most 100 jobs and defaults to 10. The required full resync interval is 600 to 604,800 seconds.
+A resync re-enqueues listed items and previously published live references that disappeared from the listing. Each
+reference is read again before publication or deletion. A 404 confirms absence. A failed request leaves the retry
+path in control. An unchanged publication retains its version.
+
+### Required Core authorization contract
+
+Current Core releases lack this contract. Keep the source unconfigured until a Core release provides and qualifies both
+the publication decision and current release authorization. A reachability check or successful connector read alone
+does not establish eligibility.
+
+- The authenticated source checks `GET /board-publication/contract` before each pass. A participating Core answers
+  `{"protocolVersion":1,"audience":"project","releaseAuthorization":"current"}`. Missing, refused or different
+  versions stop the Board pass before polling or publishing.
+- On a successful `GET /tasks/:id` or `GET /reports/:id`, Core adds the server-owned property
+  `"boardPublication":{"protocolVersion":1,"audience":"project","projectId":"<canonical project UUID>"}`
+  inside the item only when the exported fields may be read by all principals authorized solely through that
+  project's inherited read grant. Core evaluates the effective Task and Phase restrictions and associated Report
+  rules, including live Task links. The Report must also carry the shared `default` visibility and match its own
+  `project_id`. RelayBrain checks the proof against the operator's explicit same-project compartment mapping.
+  Missing or invalid proof withdraws a previously published item.
+- Core may advertise the contract only with a current per-caller read gate on every downstream release of a
+  mirrored Board item, including search, fetch and metadata previews. Every role and relevant relation is checked
+  live. During Core authorization failure or uncertainty the item is withheld. Periodic tombstones converge stored
+  data after change or deletion. They are not the authority for live access. An environment with direct readers must
+  enforce the same release rule or keep Board ingestion disabled.
+
+### Optional processing statistics
+
+The PostgreSQL daemon writes an atomic aggregate snapshot beside the CAS root when local CAS is configured. The
+v3 estate statistics door returns it only for `processing: true`. The file is bound to one deployment. Counts
+use live current heads and active projections, and the queue excludes jobs without a deployment-qualified kind.
+Notes throughput comes from the local reconciliation pass. A missing, invalid or unsupported snapshot yields
+`available: false` without removing the other statistics.
+
+An authenticated Core broker can also request `processing_board_items: true` with `processing: true`. This opt-in
+provides at most 100 live Board item references for Core to authorize against the actual caller before forwarding.
+The aggregate form and stale snapshots contain no item references. Neither form contains native note or document
+identities. Logical board totals come from the Board itself. Indexed copies are processing inventory.
+
 
 ## One content directory (owner ruling E584): the deployment preflight
 
@@ -192,9 +210,8 @@ are the ones each process is given, as seen where the check runs (the host paths
   taken-over lease writes nothing); S2 100 duplicates (one job; 100 concurrent publications are one); S2 erasure (no
   keyword row, no CAS file, no raw page holding the words; refused while open and for good after); the driver end to end.
 - `tests/test_relayhall_board_ingest.py` (no database): the `relayhall_source` block (defaults, every refusal, the
-  credential never in a repr or refusal), the board worker the runtime builds from it, the `"auto"` project map
-  (compartment by project id, ambiguous names dropped, refresh before the listings), and the pass: its cadence, the
-  resync, a source refusal logged by class without stopping the daemon, a lost connection propagated.
+  credential never in a repr or refusal), the required live publication contract, explicit project and privacy checks,
+  resync by re-fetch, pass cadence, a source refusal logged by class, and lost-connection propagation.
 - `scripts/ingest_mutation_proof.py`: every guard above removed in turn (Python mutants on the source, SQL mutants of
   0018's functions applied to the disposable database), each red on its named tests.
 - `tests/test_preflight_content_dir.py`: the content directory preflight on real directories: the same directory under
@@ -214,6 +231,5 @@ are the ones each process is given, as seen where the check runs (the host paths
   root through `reembedding.CasBlobs` (both `Pipeline` and the catch-up `Reembedding` refuse any other store): the erasure
   executor removes a plan's vector blob digests there, the scrub covers them, the vector-blob write takes the same
   per-digest lock to its COMMIT, and a failed write discards the blobs it created.
-- The KF-B3 full sweep with confirmed absence (a hard-deleted Report shows only as absence): an open item; today a
-  hard delete is noticed only when the item is fetched again.
+- Core publication and current release authorization for the versioned Board contract, plus environment qualification.
 - Ranking across the per-head and per-chunk keyword legs (section 12, search sorting).

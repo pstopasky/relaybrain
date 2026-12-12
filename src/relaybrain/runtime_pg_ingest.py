@@ -128,6 +128,35 @@ def build_worker(cfg, connection, *, digester_client=None, context=None, cas_bac
     return worker
 
 
+class BoardIngestWorker(ingest.IngestWorker):
+    def resync(self, stamp: str) -> int:
+        from .connectors import relayhall
+
+        listed, _ = self.source.changes({})
+        changes = {(item.kind, item.id): item.marker for item in listed}
+        # A disappeared ID is re-fetched, never assumed deleted from a paginated listing. Read only this
+        # deployment's live Board heads. A 404 becomes a tombstone; a source failure retains its retry.
+        def existing(tx):
+            cursor = tx.execute(
+                "SELECT ref FROM rb_publication.heads WHERE deployment_id=%s AND NOT tombstoned"
+                " AND (starts_with(ref,'relayhall/task/') OR starts_with(ref,'relayhall/report/'))",
+                (self.pipeline.deployment_id,),
+            )
+            return list(iter(cursor.fetchone, None))
+
+        prefixes = {prefix: kind for kind, prefix in relayhall.REF_PREFIX.items() if kind in self.source.kinds}
+        for row in self._tx(existing):
+            ref = row["ref"]
+            for prefix, kind in prefixes.items():
+                if ref.startswith(prefix):
+                    changes.setdefault((kind, ref[len(prefix):]), "recheck")
+                    break
+        return self.enqueue([
+            relayhall.Change(kind, ident, f"{marker}#resync:{stamp}")
+            for (kind, ident), marker in changes.items()
+        ])
+
+
 def build_board_ingest(cfg, connection, pipeline, *, context=None) -> ingest.IngestWorker | None:
     """The RelayHall Reports and Tasks source (connectors/relayhall.py) under ingest.IngestWorker, when the configuration
     has a `relayhall_source` block; None otherwise. It shares the document worker's connection, login and pipeline, so
@@ -146,12 +175,11 @@ def build_board_ingest(cfg, connection, pipeline, *, context=None) -> ingest.Ing
         source_cfg.base_url, credential_ref=source_cfg.credential_ref, resolve_secret=source_cfg.resolve_secret,
         context=context, plain_http_hosts=source_cfg.plain_http_hosts,
     )
-    projects = (relayhall.AutoProjectMap(client) if source_cfg.projects == "auto"
-                else relayhall.ProjectMap([relayhall.Project(*p) for p in source_cfg.projects]))
+    projects = relayhall.ProjectMap([relayhall.Project(*p) for p in source_cfg.projects])
     policy = relayhall.Policy(shared_visibilities=source_cfg.shared_visibilities, private_markers=source_cfg.private_markers)
-    source = relayhall.RelayHallSource(client, projects, policy, kinds=source_cfg.kinds)
+    source = relayhall.RelayHallSource(client, projects, policy, kinds=source_cfg.kinds, require_publication=True)
     owner = ("relaybrain-pg-ingest/relayhall/%s/%d" % (socket.gethostname(), os.getpid()))[:120]
-    board = ingest.IngestWorker(connection, pipeline, source, ingest.StateFile(source_cfg.state_file), owner=owner)
+    board = BoardIngestWorker(connection, pipeline, source, ingest.StateFile(source_cfg.state_file), owner=owner)
     board.poll_seconds = source_cfg.poll_seconds
     board.batch = source_cfg.batch
     board.next_at = 0.0
@@ -176,25 +204,22 @@ def run_board_ingest(worker, now: float, log=None, *, wall_clock=None) -> ingest
     board.next_at = now + board.poll_seconds
     resynced = 0
     try:
+        board.source.check_publication_contract()
         if getattr(board, "resync_seconds", 0) and now >= getattr(board, "next_resync_at", 0.0):
+            resynced = board.resync((wall_clock or _utc_stamp)())
             board.next_resync_at = now + board.resync_seconds
-            stamp = (wall_clock or _utc_stamp)()
-            from .connectors import relayhall
-            listed, _ = board.source.changes({})
-            resynced = board.enqueue([relayhall.Change(c.kind, c.id, "%s#resync:%s" % (c.marker, stamp)) for c in listed])
         result = board.cycle(limit=board.batch)
     except Exception as error:
         if reason_of(error) in ("connection", "closed"):
             raise
-        reason = getattr(error, "reason", None)
-        write("relaybrain-pg-ingest: relayhall source refused this pass (%s%s)\n"
-              % (type(error).__name__, ": " + reason if isinstance(reason, str) else ""))
+        write("relaybrain-pg-ingest: relayhall source refused this pass (%s)\n" % type(error).__name__)
         return None
     result.enqueued += resynced
     if result.enqueued or result.outcomes or result.failed:
         actions = {}
         for _, action in result.outcomes:
-            actions[action] = actions.get(action, 0) + 1
+            outcome = action.partition(":")[0]
+            actions[outcome] = actions.get(outcome, 0) + 1
         write("relaybrain-pg-ingest: relayhall source seen=%d enqueued=%d outcomes=%s failed=%s\n"
               % (result.seen, result.enqueued, json.dumps(actions, sort_keys=True),
                  json.dumps(sorted({name for _, name in result.failed}))))
@@ -231,7 +256,7 @@ def finished_items(pipeline: str, result) -> int:
     if not isinstance(result, dict):
         return 0
     if pipeline == "notes":
-        return int(result.get("completed") or 0)
+        return int(result.get("indexed") or 0)
     outcomes = result.get("outcomes") or []
     return sum(1 for _, o in outcomes if not (o in _NOT_FINISHED or str(o).startswith("fanout:")))
 
